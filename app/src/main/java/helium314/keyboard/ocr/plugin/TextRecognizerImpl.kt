@@ -3,7 +3,7 @@ package helium314.keyboard.ocr.plugin
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Rect
+import android.graphics.RectF
 import android.os.Build
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
@@ -22,6 +22,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 class TextRecognizerImpl : ITextRecognizer {
 
@@ -183,11 +187,12 @@ class TextRecognizerImpl : ITextRecognizer {
         ).ifEmpty { listOfNotNull(latinRecognizer) }
 
         if (activeRecognizers.isEmpty()) {
-            Log.w(TAG, "No active recognizers available")
-            return null
+            // an empty result means "no text in the image", so a failure has to be thrown
+            throw IllegalStateException("no text recognizer could be started")
         }
 
         val results = mutableListOf<Text>()
+        var failure: Throwable? = null
         for (rec in activeRecognizers) {
             try {
                 val task = rec.process(image)
@@ -198,14 +203,16 @@ class TextRecognizerImpl : ITextRecognizer {
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "Recognizer pass failed for $rec", e)
+                failure = e
             }
         }
 
         if (results.isEmpty()) {
+            failure?.let { throw it }
             Log.w(TAG, "No text recognized across all active recognizers")
-            return null
+            return emptyList()
         }
-        val merged = mergeAndDeduplicate(results)
+        val merged = mergePasses(results)
         Log.i(TAG, "Final merged and deduplicated text lines: ${merged.size}")
         return merged
     }
@@ -241,71 +248,107 @@ class TextRecognizerImpl : ITextRecognizer {
             lines
         } catch (e: Throwable) {
             Log.e(TAG, "Single recognizer failed", e)
-            null
+            throw e
         }
     }
 
-    private data class ScoredLine(
-        val text: String,
-        val rect: Rect?,
-        val score: Int
-    )
-
-    private fun mergeAndDeduplicate(results: List<Text>): List<String> {
-        val candidateLines = mutableListOf<ScoredLine>()
-        for (result in results) {
-            for (block in result.textBlocks) {
-                for (line in block.lines) {
-                    val rawText = line.text.trim()
-                    if (rawText.isNotBlank()) {
-                        val score = computeScriptScore(rawText)
-                        candidateLines.add(ScoredLine(rawText, line.boundingBox, score))
-                    }
-                }
-            }
-        }
-
-        if (candidateLines.isEmpty()) return emptyList()
-
-        // Deduplicate spatial overlaps and matching lines
-        val finalLines = mutableListOf<ScoredLine>()
-        for (candidate in candidateLines) {
-            val overlappingIdx = finalLines.indexOfFirst { existing ->
-                isOverlapping(existing, candidate)
-            }
-            if (overlappingIdx == -1) {
-                finalLines.add(candidate)
-            } else {
-                val existing = finalLines[overlappingIdx]
-                // Keep the one with higher script score or longer text
-                if (candidate.score > existing.score || 
-                    (candidate.score == existing.score && candidate.text.length > existing.text.length)) {
-                    finalLines[overlappingIdx] = candidate
-                }
-            }
-        }
-
-        // Sort lines top-to-bottom, left-to-right to preserve natural reading order
-        finalLines.sortWith(compareBy({ it.rect?.top ?: 0 }, { it.rect?.left ?: 0 }))
-        return finalLines.map { it.text }
+    /** [box] is upright: the tilt of the photo is taken out, so neighbouring lines do not overlap. */
+    private class Line(val text: String, val box: RectF?, val score: Int) {
+        val length = text.count { !it.isWhitespace() }
     }
 
-    private fun isOverlapping(lineA: ScoredLine, lineB: ScoredLine): Boolean {
-        // Direct string match
-        if (lineA.text.equals(lineB.text, ignoreCase = true)) return true
+    /** Starts with the best pass, in its own reading order, and adds what the other passes read better or alone. */
+    private fun mergePasses(results: List<Text>): List<String> {
+        val angle = tiltOf(results)
+        val passes = results.map { readLines(it, angle) }.sortedByDescending { pass -> pass.sumOf { it.score } }
+        val merged = passes.first().toMutableList()
+        passes.drop(1).forEach { addPass(merged, it) }
+        return merged.map { it.text }
+    }
 
-        // Spatial bounding box overlap check
-        val rectA = lineA.rect ?: return false
-        val rectB = lineB.rect ?: return false
+    /** Angle of the text in radians, 0 if it is not a small tilt (vertical or upside-down text). */
+    private fun tiltOf(results: List<Text>): Double {
+        var dx = 0.0
+        var dy = 0.0
+        for (line in results.flatMap { it.textBlocks }.flatMap { it.lines }) {
+            val corners = line.cornerPoints?.takeIf { it.size == 4 } ?: continue
+            dx += corners[1].x - corners[0].x
+            dy += corners[1].y - corners[0].y
+        }
+        val angle = atan2(dy, dx)
+        return if (abs(angle) > Math.PI / 4) 0.0 else angle
+    }
 
-        val intersect = Rect()
-        if (!intersect.setIntersect(rectA, rectB)) return false
+    private fun readLines(result: Text, angle: Double): List<Line> =
+        result.textBlocks.flatMap { it.lines }.filter { it.text.isNotBlank() }.map { line ->
+            val text = line.text.trim()
+            Line(text, uprightBox(line, angle), computeScriptScore(text))
+        }
 
-        val intersectArea = intersect.width() * intersect.height()
-        val minArea = minOf(rectA.width() * rectA.height(), rectB.width() * rectB.height())
-        if (minArea <= 0) return false
+    private fun uprightBox(line: Text.Line, angle: Double): RectF? {
+        val corners = line.cornerPoints?.takeIf { it.size == 4 } ?: return line.boundingBox?.let { RectF(it) }
+        val xs = corners.map { (it.x * cos(angle) + it.y * sin(angle)).toFloat() }
+        val ys = corners.map { (it.y * cos(angle) - it.x * sin(angle)).toFloat() }
+        return RectF(xs.min(), ys.min(), xs.max(), ys.max())
+    }
 
-        return (intersectArea.toFloat() / minArea.toFloat()) > 0.4f
+    /** Lines are only compared with lines of other passes: one pass reads each line of the image once. */
+    private fun addPass(merged: MutableList<Line>, pass: List<Line>) {
+        val before = merged.toList()
+        val left = pass.toMutableList()
+        while (left.isNotEmpty()) {
+            // all lines of both sides that cover the same area, for example a full line and its two halves
+            val theirs = mutableSetOf(left.removeAt(0))
+            var ours: List<Line>
+            do {
+                ours = before.filter { line -> theirs.any { isSameLine(line, it) } }
+                val more = left.filter { line -> ours.any { isSameLine(it, line) } }
+                theirs += more
+                left -= more.toSet()
+            } while (more.isNotEmpty())
+
+            val winners = pass.filter { it in theirs }
+            if (ours.isEmpty()) {
+                winners.forEach { merged.add(placeFor(it, merged), it) }
+            } else if (isBetter(winners, ours)) {
+                val start = merged.indexOf(ours.first())
+                merged.removeAll(ours.toSet())
+                merged.addAll(start, winners)
+            }
+        }
+    }
+
+    private fun isBetter(new: List<Line>, current: List<Line>): Boolean {
+        val newLength = new.sumOf { it.length }
+        val currentLength = current.sumOf { it.length }
+        // one short misreading must not swallow several real lines, whatever its script scores
+        if (current.size > 1 && newLength * 2 < currentLength) return false
+        if (new.size > 1 && currentLength * 2 < newLength) return true
+        val newScore = new.sumOf { it.score }
+        val currentScore = current.sumOf { it.score }
+        return newScore > currentScore || (newScore == currentScore && newLength > currentLength)
+    }
+
+    /** After the last line above it in the same column, else before the first one below it, else at the end. */
+    private fun placeFor(line: Line, merged: List<Line>): Int {
+        val box = line.box ?: return merged.size
+        fun sameColumn(other: RectF) = other.left < box.right && box.left < other.right
+        val above = merged.indexOfLast { it.box != null && sameColumn(it.box) && it.box.centerY() <= box.centerY() }
+        if (above != -1) return above + 1
+        val below = merged.indexOfFirst { it.box != null && sameColumn(it.box) }
+        return if (below != -1) below else merged.size
+    }
+
+    private fun isSameLine(lineA: Line, lineB: Line): Boolean {
+        val boxA = lineA.box
+        val boxB = lineB.box
+        // the same text at another place is a line of its own
+        if (boxA == null || boxB == null) return lineA.text.equals(lineB.text, ignoreCase = true)
+
+        val shared = RectF()
+        if (!shared.setIntersect(boxA, boxB)) return false
+        val minArea = minOf(boxA.width() * boxA.height(), boxB.width() * boxB.height())
+        return minArea > 0 && shared.width() * shared.height() / minArea > 0.4f
     }
 
     private fun computeScriptScore(text: String): Int {
