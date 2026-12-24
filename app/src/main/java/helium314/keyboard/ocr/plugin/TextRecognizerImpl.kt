@@ -3,7 +3,6 @@ package helium314.keyboard.ocr.plugin
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.RectF
 import android.os.Build
 import android.util.Log
 import com.google.android.gms.tasks.Tasks
@@ -252,18 +251,9 @@ class TextRecognizerImpl : ITextRecognizer {
         }
     }
 
-    /** [box] is upright: the tilt of the photo is taken out, so neighbouring lines do not overlap. */
-    private class Line(val text: String, val box: RectF?, val score: Int) {
-        val length = text.count { !it.isWhitespace() }
-    }
-
-    /** Starts with the best pass, in its own reading order, and adds what the other passes read better or alone. */
     private fun mergePasses(results: List<Text>): List<String> {
         val angle = tiltOf(results)
-        val passes = results.map { readLines(it, angle) }.sortedByDescending { pass -> pass.sumOf { it.score } }
-        val merged = passes.first().toMutableList()
-        passes.drop(1).forEach { addPass(merged, it) }
-        return merged.map { it.text }
+        return mergeLines(results.map { readLines(it, angle) }).map { it.text }
     }
 
     /** Angle of the text in radians, 0 if it is not a small tilt (vertical or upside-down text). */
@@ -285,70 +275,13 @@ class TextRecognizerImpl : ITextRecognizer {
             Line(text, uprightBox(line, angle), computeScriptScore(text))
         }
 
-    private fun uprightBox(line: Text.Line, angle: Double): RectF? {
-        val corners = line.cornerPoints?.takeIf { it.size == 4 } ?: return line.boundingBox?.let { RectF(it) }
+    private fun uprightBox(line: Text.Line, angle: Double): Box? {
+        val corners = line.cornerPoints?.takeIf { it.size == 4 } ?: return line.boundingBox?.let {
+            Box(it.left.toFloat(), it.top.toFloat(), it.right.toFloat(), it.bottom.toFloat())
+        }
         val xs = corners.map { (it.x * cos(angle) + it.y * sin(angle)).toFloat() }
         val ys = corners.map { (it.y * cos(angle) - it.x * sin(angle)).toFloat() }
-        return RectF(xs.min(), ys.min(), xs.max(), ys.max())
-    }
-
-    /** Lines are only compared with lines of other passes: one pass reads each line of the image once. */
-    private fun addPass(merged: MutableList<Line>, pass: List<Line>) {
-        val before = merged.toList()
-        val left = pass.toMutableList()
-        while (left.isNotEmpty()) {
-            // all lines of both sides that cover the same area, for example a full line and its two halves
-            val theirs = mutableSetOf(left.removeAt(0))
-            var ours: List<Line>
-            do {
-                ours = before.filter { line -> theirs.any { isSameLine(line, it) } }
-                val more = left.filter { line -> ours.any { isSameLine(it, line) } }
-                theirs += more
-                left -= more.toSet()
-            } while (more.isNotEmpty())
-
-            val winners = pass.filter { it in theirs }
-            if (ours.isEmpty()) {
-                winners.forEach { merged.add(placeFor(it, merged), it) }
-            } else if (isBetter(winners, ours)) {
-                val start = merged.indexOf(ours.first())
-                merged.removeAll(ours.toSet())
-                merged.addAll(start, winners)
-            }
-        }
-    }
-
-    private fun isBetter(new: List<Line>, current: List<Line>): Boolean {
-        val newLength = new.sumOf { it.length }
-        val currentLength = current.sumOf { it.length }
-        // one short misreading must not swallow several real lines, whatever its script scores
-        if (current.size > 1 && newLength * 2 < currentLength) return false
-        if (new.size > 1 && currentLength * 2 < newLength) return true
-        val newScore = new.sumOf { it.score }
-        val currentScore = current.sumOf { it.score }
-        return newScore > currentScore || (newScore == currentScore && newLength > currentLength)
-    }
-
-    /** After the last line above it in the same column, else before the first one below it, else at the end. */
-    private fun placeFor(line: Line, merged: List<Line>): Int {
-        val box = line.box ?: return merged.size
-        fun sameColumn(other: RectF) = other.left < box.right && box.left < other.right
-        val above = merged.indexOfLast { it.box != null && sameColumn(it.box) && it.box.centerY() <= box.centerY() }
-        if (above != -1) return above + 1
-        val below = merged.indexOfFirst { it.box != null && sameColumn(it.box) }
-        return if (below != -1) below else merged.size
-    }
-
-    private fun isSameLine(lineA: Line, lineB: Line): Boolean {
-        val boxA = lineA.box
-        val boxB = lineB.box
-        // the same text at another place is a line of its own
-        if (boxA == null || boxB == null) return lineA.text.equals(lineB.text, ignoreCase = true)
-
-        val shared = RectF()
-        if (!shared.setIntersect(boxA, boxB)) return false
-        val minArea = minOf(boxA.width() * boxA.height(), boxB.width() * boxB.height())
-        return minArea > 0 && shared.width() * shared.height() / minArea > 0.4f
+        return Box(xs.min(), ys.min(), xs.max(), ys.max())
     }
 
     private fun computeScriptScore(text: String): Int {
