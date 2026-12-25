@@ -50,6 +50,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: app/build/outputs/apk/release/ocr_plugin-*.apk
-          generate_release_notes: true
+          name: OCR Plugin ${{ github.ref_name }}
+          body_path: docs/releasenote/release_notes_${{ github.ref_name }}.md
           draft: false
           prerelease: false
